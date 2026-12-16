@@ -13,47 +13,82 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      AERO_KEYSTORE_BASE64: ${{ secrets.AERO_KEYSTORE_BASE64 }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
-      - uses: gradle/actions/setup-gradle@v4
+
+      # Cài Android SDK thủ công — ổn định hơn setup-android action trên runner mới
+      - name: Setup Android SDK
+        run: |
+          set -euo pipefail
+          ANDROID_HOME="${ANDROID_HOME:-$HOME/android-sdk}"
+          mkdir -p "$ANDROID_HOME/cmdline-tools"
+          cd /tmp
+          curl -fsSL -o cmdtools.zip https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+          unzip -q cmdtools.zip -d "$ANDROID_HOME/cmdline-tools"
+          rm cmdtools.zip
+          # Cấu trúc thư mục mà sdkmanager yêu cầu
+          if [ -d "$ANDROID_HOME/cmdline-tools/cmdline-tools" ]; then
+            mv "$ANDROID_HOME/cmdline-tools/cmdline-tools" "$ANDROID_HOME/cmdline-tools/latest"
+          elif [ -d "$ANDROID_HOME/cmdline-tools/tools" ]; then
+            mv "$ANDROID_HOME/cmdline-tools/tools" "$ANDROID_HOME/cmdline-tools/latest"
+          fi
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "$ANDROID_HOME/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_HOME" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_HOME" \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.9"
 
       - name: Build debug APK
-        run: gradle assembleDebug --no-daemon
+        run: gradle assembleDebug --no-daemon --stacktrace
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
         with:
           name: Aero-Keyboard-debug
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 14
 
-      # Bản release ký bằng secret (chỉ khi đã cấu hình GitHub Secrets)
       - name: Decode release keystore
-        if: ${{ secrets.AERO_KEYSTORE_BASE64 != '' }}
-        env:
-          AERO_KEYSTORE_BASE64: ${{ secrets.AERO_KEYSTORE_BASE64 }}
+        if: ${{ env.AERO_KEYSTORE_BASE64 != '' }}
         run: |
-          echo "$AERO_KEYSTORE_BASE64" | base64 -d > aero-release.keystore
+          # Strip whitespace/newlines in case secret was pasted with line wraps
+          echo "$AERO_KEYSTORE_BASE64" | tr -d '\n\r\t ' | base64 --decode > aero-release.keystore
+          file aero-release.keystore
+          ls -la aero-release.keystore
 
       - name: Build signed release APK
-        if: ${{ secrets.AERO_KEYSTORE_BASE64 != '' }}
+        if: ${{ env.AERO_KEYSTORE_BASE64 != '' }}
         env:
           AERO_STORE_FILE: aero-release.keystore
           AERO_STORE_PASSWORD: ${{ secrets.AERO_STORE_PASSWORD }}
           AERO_KEY_ALIAS: ${{ secrets.AERO_KEY_ALIAS }}
           AERO_KEY_PASSWORD: ${{ secrets.AERO_KEY_PASSWORD }}
-        run: gradle assembleRelease --no-daemon
+        run: gradle assembleRelease --no-daemon --stacktrace
 
-      - uses: actions/upload-artifact@v4
-        if: ${{ secrets.AERO_KEYSTORE_BASE64 != '' }}
+      - name: Upload release APK
+        if: ${{ env.AERO_KEYSTORE_BASE64 != '' }}
+        uses: actions/upload-artifact@v4
         with:
           name: Aero-Keyboard-release
-          path: app/build/outputs/apk/release/app-release.apk
+          path: app/build/outputs/apk/release/
           if-no-files-found: error
           retention-days: 30

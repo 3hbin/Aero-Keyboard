@@ -14,8 +14,8 @@ android {
         applicationId = "com.aero.keyboard"
         minSdk = 28
         targetSdk = 35
-        versionCode = 4
-        versionName = "1.2.1"
+        versionCode = 8
+        versionName = "1.5.0"
     }
     buildFeatures { compose = true }
     compileOptions {

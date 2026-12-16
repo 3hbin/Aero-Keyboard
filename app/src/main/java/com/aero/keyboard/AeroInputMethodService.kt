@@ -9,16 +9,23 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.inputmethodservice.InputMethodService
+import android.media.AudioManager
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.speech.RecognizerIntent
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import android.widget.Button
 import android.widget.HorizontalScrollView
+import android.widget.ImageButton
+import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.PopupWindow
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -27,7 +34,7 @@ import androidx.core.content.ContextCompat
 class AeroInputMethodService : InputMethodService() {
 
     private enum class Mode { LETTERS, NUMBERS, SYMBOLS }
-    private enum class Panel { NONE, EMOJI, CLIPBOARD, MORE }
+    private enum class Panel { NONE, EMOJI, CLIPBOARD, MORE, PHRASES }
 
     private var shiftLocked = false
     private var shiftOnce = false
@@ -35,16 +42,47 @@ class AeroInputMethodService : InputMethodService() {
     private var panel = Panel.NONE
     private var emojiCategoryIndex = 0
     private var language = "en"
+    private var lastSpaceTime = 0L
+    private var undoBuffer: String? = null
+    private var emojiSearchQuery = ""
 
-    // Themes
-    private var bgColor = 0xFF1C1B1F.toInt()
-    private var keyBg = 0xFF2B2930.toInt()
-    private var keyBgSpecial = 0xFF3B3841.toInt()
-    private var keyBgAccent = 0xFF4A4458.toInt()
-    private var textPrimary = 0xFFE6E1E5.toInt()
-    private var textSecondary = 0xFFCAC4D0.toInt()
-    private val enterColor = 0xFF6750A4.toInt()
-    private val toolbarBg = 0xFF252329.toInt()
+    private val handler = Handler(Looper.getMainLooper())
+    private var deleteRepeating = false
+    private var previewPopup: PopupWindow? = null
+
+    private var bgColor = 0xFF1A1A1A.toInt()
+    private var keyBg = 0xFF2C2C2C.toInt()
+    private var keyBgSpecial = 0xFF3C3C3C.toInt()
+    private var keyBgAccent = 0xFF3A3A3A.toInt()
+    private var textPrimary = 0xFFFFFFFF.toInt()
+    private var textSecondary = 0xFFDADADA.toInt()
+    private var enterColor = 0xFF8AB4F8.toInt()
+    private val toolbarBg = 0xFF202020.toInt()
+
+    // Long-press accent maps (feature: long-press dấu)
+    private val longPressMap = mapOf(
+        "a" to listOf("à", "á", "ả", "ã", "ạ", "ă", "ằ", "ắ", "ẳ", "ẵ", "ặ", "â", "ầ", "ấ", "ẩ", "ẫ", "ậ"),
+        "A" to listOf("À", "Á", "Ả", "Ã", "Ạ", "Ă", "Ằ", "Ắ", "Ẳ", "Ẵ", "Ặ", "Â", "Ầ", "Ấ", "Ẩ", "Ẫ", "Ậ"),
+        "e" to listOf("è", "é", "ẻ", "ẽ", "ẹ", "ê", "ề", "ế", "ể", "ễ", "ệ"),
+        "E" to listOf("È", "É", "Ẻ", "Ẽ", "Ẹ", "Ê", "Ề", "Ế", "Ể", "Ễ", "Ệ"),
+        "o" to listOf("ò", "ó", "ỏ", "õ", "ọ", "ô", "ồ", "ố", "ổ", "ỗ", "ộ", "ơ", "ờ", "ớ", "ở", "ỡ", "ợ"),
+        "O" to listOf("Ò", "Ó", "Ỏ", "Õ", "Ọ", "Ô", "Ồ", "Ố", "Ổ", "Ỗ", "Ộ", "Ơ", "Ờ", "Ớ", "Ở", "Ỡ", "Ợ"),
+        "u" to listOf("ù", "ú", "ủ", "ũ", "ụ", "ư", "ừ", "ứ", "ử", "ữ", "ự"),
+        "U" to listOf("Ù", "Ú", "Ủ", "Ũ", "Ụ", "Ư", "Ừ", "Ứ", "Ử", "Ữ", "Ự"),
+        "i" to listOf("ì", "í", "ỉ", "ĩ", "ị"),
+        "I" to listOf("Ì", "Í", "Ỉ", "Ĩ", "Ị"),
+        "y" to listOf("ỳ", "ý", "ỷ", "ỹ", "ỵ"),
+        "Y" to listOf("Ỳ", "Ý", "Ỷ", "Ỹ", "Ỵ"),
+        "d" to listOf("đ"),
+        "D" to listOf("Đ"),
+        "." to listOf("…", "•", "·"),
+        "," to listOf("、", "，"),
+        "?" to listOf("¿"),
+        "!" to listOf("¡"),
+        "-" to listOf("—", "–", "_"),
+        "'" to listOf("'", "'", "‚", "‘", "’"),
+        "\"" to listOf("\"", "“", "”", "«", "»")
+    )
 
     override fun onCreateInputView(): View {
         loadTheme()
@@ -60,29 +98,51 @@ class AeroInputMethodService : InputMethodService() {
         panel = Panel.NONE
         loadTheme()
         language = KeyboardPreferences.language(this)
-        // Capture clipboard if new
+        // Auto-capital at start of field
+        if (KeyboardPreferences.autoCapital(this)) {
+            val caps = info?.inputType?.and(EditorInfo.TYPE_MASK_CLASS) == EditorInfo.TYPE_CLASS_TEXT
+            if (caps) shiftOnce = true
+        }
         captureClipboard()
         setInputView(buildRoot())
     }
 
+    override fun onDestroy() {
+        dismissPreview()
+        stopDeleteRepeat()
+        super.onDestroy()
+    }
+
     private fun loadTheme() {
-        when (KeyboardPreferences.theme(this)) {
+        var theme = KeyboardPreferences.theme(this)
+        if (theme == "system") {
+            val night = (resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
+                android.content.res.Configuration.UI_MODE_NIGHT_YES
+            theme = if (night) "dark" else "light"
+        }
+        when (theme) {
             "light" -> {
-                bgColor = 0xFFF2F0F4.toInt()
+                bgColor = 0xFFDCE1E9.toInt()
                 keyBg = 0xFFFFFFFF.toInt()
-                keyBgSpecial = 0xFFE7E0EC.toInt()
-                keyBgAccent = 0xFFD0BCFF.toInt()
-                textPrimary = 0xFF1C1B1F.toInt()
-                textSecondary = 0xFF49454F.toInt()
+                keyBgSpecial = 0xFFC8CDD5.toInt()
+                keyBgAccent = 0xFFE8EAED.toInt()
+                textPrimary = 0xFF202124.toInt()
+                textSecondary = 0xFF3C4043.toInt()
             }
             else -> {
-                bgColor = 0xFF1C1B1F.toInt()
-                keyBg = 0xFF2B2930.toInt()
-                keyBgSpecial = 0xFF3B3841.toInt()
-                keyBgAccent = 0xFF4A4458.toInt()
-                textPrimary = 0xFFE6E1E5.toInt()
-                textSecondary = 0xFFCAC4D0.toInt()
+                bgColor = 0xFF1A1A1A.toInt()
+                keyBg = 0xFF2C2C2C.toInt()
+                keyBgSpecial = 0xFF3C3C3C.toInt()
+                keyBgAccent = 0xFF3A3A3A.toInt()
+                textPrimary = 0xFFFFFFFF.toInt()
+                textSecondary = 0xFFDADADA.toInt()
             }
+        }
+        enterColor = when (KeyboardPreferences.accent(this)) {
+            "green" -> 0xFF81C995.toInt()
+            "orange" -> 0xFFFDD663.toInt()
+            "purple" -> 0xFFD7AEFB.toInt()
+            else -> 0xFF8AB4F8.toInt() // blue
         }
     }
 
@@ -90,10 +150,11 @@ class AeroInputMethodService : InputMethodService() {
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, resources.displayMetrics).toInt()
 
     private fun keyHeight(): Int = dp(KeyboardPreferences.keyHeightDp(this).toFloat())
-    private fun hM() = dp(2f)
-    private fun vM() = dp(4f)
+    private fun hM() = dp(3f)
+    private fun vM() = dp(5f)
 
     private fun rebuild() {
+        dismissPreview()
         setInputView(buildRoot())
     }
 
@@ -105,6 +166,107 @@ class AeroInputMethodService : InputMethodService() {
                 val t = clip.getItemAt(0).coerceToText(this)?.toString()?.trim()
                 if (!t.isNullOrBlank()) KeyboardPreferences.addClipboard(this, t)
             }
+        } catch (_: Exception) { }
+    }
+
+    private fun playClick() {
+        if (!KeyboardPreferences.sound(this)) return
+        try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            am.playSoundEffect(AudioManager.FX_KEY_CLICK, 0.6f)
+        } catch (_: Exception) { }
+    }
+
+    private fun haptic() {
+        // applied on views
+    }
+
+    private fun feedback(view: View) {
+        if (KeyboardPreferences.vibration(this)) {
+            view.performHapticFeedback(android.view.HapticFeedbackConstants.KEYBOARD_TAP)
+        }
+        playClick()
+    }
+
+    // ── Key preview popup ─────────────────────────────────
+    private fun showPreview(anchor: View, label: String) {
+        if (!KeyboardPreferences.keyPreview(this) || label.isBlank()) return
+        dismissPreview()
+        val tv = TextView(this).apply {
+            text = label
+            setTextColor(textPrimary)
+            textSize = 28f
+            gravity = Gravity.CENTER
+            setPadding(dp(16f), dp(10f), dp(16f), dp(10f))
+            background = GradientDrawable().apply {
+                setColor(keyBgSpecial)
+                cornerRadius = dp(10f).toFloat()
+                setStroke(dp(1f), 0x33FFFFFF)
+            }
+        }
+        previewPopup = PopupWindow(tv, dp(56f), dp(56f), false).apply {
+            elevation = 12f
+            isOutsideTouchable = true
+        }
+        try {
+            previewPopup?.showAsDropDown(anchor, (anchor.width - dp(56f)) / 2, -anchor.height - dp(56f))
+        } catch (_: Exception) { }
+    }
+
+    private fun dismissPreview() {
+        try { previewPopup?.dismiss() } catch (_: Exception) { }
+        previewPopup = null
+    }
+
+    // ── Hold-delete ───────────────────────────────────────
+    private val deleteRunnable = object : Runnable {
+        override fun run() {
+            if (!deleteRepeating) return
+            currentInputConnection?.deleteSurroundingText(1, 0)
+            handler.postDelayed(this, 40)
+        }
+    }
+
+    private fun startDeleteRepeat() {
+        deleteRepeating = true
+        handler.postDelayed(deleteRunnable, 350)
+    }
+
+    private fun stopDeleteRepeat() {
+        deleteRepeating = false
+        handler.removeCallbacks(deleteRunnable)
+    }
+
+    // ── Long-press accent picker ──────────────────────────
+    private fun showLongPressPicker(anchor: View, base: String) {
+        val options = longPressMap[base] ?: return
+        dismissPreview()
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(6f), dp(6f), dp(6f), dp(6f))
+            background = GradientDrawable().apply {
+                setColor(keyBgSpecial)
+                cornerRadius = dp(12f).toFloat()
+            }
+        }
+        val popup = PopupWindow(row, ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, true)
+        options.forEach { opt ->
+            val b = TextView(this).apply {
+                text = opt
+                setTextColor(textPrimary)
+                textSize = 20f
+                gravity = Gravity.CENTER
+                setPadding(dp(12f), dp(10f), dp(12f), dp(10f))
+                setOnClickListener {
+                    currentInputConnection?.commitText(opt, 1)
+                    afterCommitLetter()
+                    popup.dismiss()
+                }
+            }
+            row.addView(b)
+        }
+        try {
+            popup.showAsDropDown(anchor, 0, -anchor.height - dp(52f))
         } catch (_: Exception) { }
     }
 
@@ -123,22 +285,27 @@ class AeroInputMethodService : InputMethodService() {
             }
         }
 
-        // One-handed: wrap content with side spacers
         val oneHand = KeyboardPreferences.oneHanded(this)
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(3f), dp(6f), dp(3f), dp(6f))
+            setPadding(dp(4f), dp(4f), dp(4f), dp(8f))
         }
 
-        content.addView(buildToolbar())
+        if (!KeyboardPreferences.hideToolbar(this)) {
+            content.addView(buildToolbar())
+        }
 
         when (panel) {
             Panel.EMOJI -> content.addView(buildEmojiPanel())
             Panel.CLIPBOARD -> content.addView(buildClipboardPanel())
             Panel.MORE -> content.addView(buildMorePanel())
+            Panel.PHRASES -> content.addView(buildPhrasesPanel())
             Panel.NONE -> {
                 when (mode) {
-                    Mode.LETTERS -> addLetterRows(content)
+                    Mode.LETTERS -> {
+                        if (KeyboardPreferences.numberRow(this)) addTopNumberRow(content)
+                        addLetterRows(content)
+                    }
                     Mode.NUMBERS -> addNumberRows(content)
                     Mode.SYMBOLS -> addSymbolRows(content)
                 }
@@ -153,10 +320,10 @@ class AeroInputMethodService : InputMethodService() {
             val spacer = View(this)
             val paramsContent = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.72f)
             val paramsSpacer = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.28f)
-            if (oneHand == 1) { // left
+            if (oneHand == 1) {
                 row.addView(content, paramsContent)
                 row.addView(spacer, paramsSpacer)
-            } else { // right
+            } else {
                 row.addView(spacer, paramsSpacer)
                 row.addView(content, paramsContent)
             }
@@ -165,77 +332,204 @@ class AeroInputMethodService : InputMethodService() {
         return outer
     }
 
-    // ── Toolbar ──────────────────────────────────────────
     private fun buildToolbar(): LinearLayout {
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(4f), dp(2f), dp(4f), dp(6f))
+            setPadding(dp(6f), dp(4f), dp(6f), dp(6f))
             background = GradientDrawable().apply {
                 setColor(toolbarBg)
-                cornerRadius = dp(10f).toFloat()
+                cornerRadius = dp(14f).toFloat()
             }
         }
 
-        fun tool(label: String, onClick: () -> Unit) = TextView(this).apply {
-            text = label
-            setTextColor(textPrimary)
-            textSize = 18f
-            gravity = Gravity.CENTER
-            setPadding(dp(10f), dp(8f), dp(10f), dp(8f))
-            setOnClickListener {
-                haptic()
-                onClick()
+        fun iconBtn(resId: Int, contentDesc: String, onClick: () -> Unit): ImageButton {
+            return ImageButton(this).apply {
+                setImageResource(resId)
+                contentDescription = contentDesc
+                background = GradientDrawable().apply {
+                    setColor(0x00000000)
+                    cornerRadius = dp(20f).toFloat()
+                }
+                scaleType = ImageView.ScaleType.CENTER_INSIDE
+                setPadding(dp(10f), dp(8f), dp(10f), dp(8f))
+                imageTintList = android.content.res.ColorStateList.valueOf(textSecondary)
+                setOnClickListener {
+                    feedback(this)
+                    onClick()
+                }
             }
         }
 
-        bar.addView(tool("😊") {
+        bar.addView(iconBtn(R.drawable.ic_emoji, "Emoji") {
             panel = if (panel == Panel.EMOJI) Panel.NONE else Panel.EMOJI
             rebuild()
-        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        }, LinearLayout.LayoutParams(0, dp(40f), 1f))
 
-        bar.addView(tool("📋") {
+        bar.addView(iconBtn(R.drawable.ic_clipboard, "Clipboard") {
             captureClipboard()
             panel = if (panel == Panel.CLIPBOARD) Panel.NONE else Panel.CLIPBOARD
             rebuild()
-        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        }, LinearLayout.LayoutParams(0, dp(40f), 1f))
 
-        bar.addView(tool("🎤") {
+        // Phrases (feature 9)
+        bar.addView(iconBtn(R.drawable.ic_text_edit, "Phrases") {
+            panel = if (panel == Panel.PHRASES) Panel.NONE else Panel.PHRASES
+            rebuild()
+        }, LinearLayout.LayoutParams(0, dp(40f), 1f))
+
+        bar.addView(iconBtn(R.drawable.ic_mic, "Mic") {
             startVoiceInput()
-        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        }, LinearLayout.LayoutParams(0, dp(40f), 1f))
 
-        bar.addView(tool("🌐") {
+        bar.addView(iconBtn(R.drawable.ic_translate, "Translate") {
             openTranslate()
-        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        }, LinearLayout.LayoutParams(0, dp(40f), 1f))
 
-        bar.addView(tool("Aa") {
-            // Text edit helpers panel via more
+        bar.addView(iconBtn(R.drawable.ic_settings, "More") {
             panel = if (panel == Panel.MORE) Panel.NONE else Panel.MORE
             rebuild()
-        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        }, LinearLayout.LayoutParams(0, dp(40f), 1f))
 
-        bar.addView(tool(if (language == "vi") "VI" else "EN") {
-            language = if (language == "vi") "en" else "vi"
-            KeyboardPreferences.setLanguage(this@AeroInputMethodService, language)
-            Toast.makeText(
-                this@AeroInputMethodService,
-                if (language == "vi") "Tiếng Việt (Telex cơ bản)" else "English",
-                Toast.LENGTH_SHORT
-            ).show()
-            rebuild()
-        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        val langChip = TextView(this).apply {
+            text = if (language == "vi") "VI" else "EN"
+            setTextColor(textPrimary)
+            textSize = 13f
+            gravity = Gravity.CENTER
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            background = GradientDrawable().apply {
+                setColor(keyBgSpecial)
+                cornerRadius = dp(16f).toFloat()
+            }
+            setPadding(dp(10f), dp(6f), dp(10f), dp(6f))
+            setOnClickListener {
+                language = if (language == "vi") "en" else "vi"
+                KeyboardPreferences.setLanguage(this@AeroInputMethodService, language)
+                Toast.makeText(
+                    this@AeroInputMethodService,
+                    if (language == "vi") "Tiếng Việt (Telex)" else "English",
+                    Toast.LENGTH_SHORT
+                ).show()
+                rebuild()
+            }
+        }
+        bar.addView(langChip, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34f)).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            marginStart = dp(4f)
+            marginEnd = dp(2f)
+        })
 
         return bar
     }
 
-    // ── Emoji panel ──────────────────────────────────────
+    // ── Phrases panel ─────────────────────────────────────
+    private fun buildPhrasesPanel(): LinearLayout {
+        val wrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        wrap.addView(TextView(this).apply {
+            text = "Cụm từ nhanh"
+            setTextColor(textPrimary)
+            textSize = 14f
+            setPadding(dp(8f), dp(6f), dp(8f), dp(4f))
+        })
+        val scroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(180f))
+        }
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        KeyboardPreferences.phrases(this).forEach { phrase ->
+            val row = TextView(this).apply {
+                text = phrase
+                setTextColor(textPrimary)
+                textSize = 15f
+                setPadding(dp(14f), dp(12f), dp(14f), dp(12f))
+                background = GradientDrawable().apply {
+                    setColor(keyBg)
+                    cornerRadius = dp(10f).toFloat()
+                }
+                setOnClickListener {
+                    feedback(this)
+                    currentInputConnection?.commitText(phrase, 1)
+                    panel = Panel.NONE
+                    rebuild()
+                }
+            }
+            list.addView(row, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(dp(6f), dp(4f), dp(6f), dp(4f)) })
+        }
+        scroll.addView(list)
+        wrap.addView(scroll)
+        wrap.addView(actionBarButton("Đóng") {
+            panel = Panel.NONE
+            rebuild()
+        })
+        return wrap
+    }
+
     private fun buildEmojiPanel(): LinearLayout {
         val wrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
-        // Category tabs
-        val tabsScroll = HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
+        // Filter chips (tìm theo nhóm)
+        val searchScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
+        val searchRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(6f), dp(4f), dp(6f), dp(4f))
         }
+        val filters = listOf("" to "Tất cả", "Mặt" to "Mặt", "Người" to "Người", "Động" to "Động vật", "Đồ ăn" to "Đồ ăn", "Du lịch" to "Du lịch")
+        filters.forEach { (q, label) ->
+            val selected = emojiSearchQuery == q || (q.isEmpty() && emojiSearchQuery.isEmpty())
+            searchRow.addView(TextView(this).apply {
+                text = label
+                setTextColor(if (selected) textPrimary else textSecondary)
+                textSize = 12f
+                setPadding(dp(12f), dp(8f), dp(12f), dp(8f))
+                background = GradientDrawable().apply {
+                    setColor(if (selected) keyBgAccent else keyBg)
+                    cornerRadius = dp(14f).toFloat()
+                }
+                setOnClickListener {
+                    emojiSearchQuery = q
+                    if (q.isNotEmpty()) {
+                        val idx = EmojiData.categories.indexOfFirst { it.name.contains(q, ignoreCase = true) }
+                        if (idx >= 0) emojiCategoryIndex = idx
+                    }
+                    rebuild()
+                }
+            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                setMargins(dp(3f), 0, dp(3f), 0)
+            })
+        }
+        searchScroll.addView(searchRow)
+        wrap.addView(searchScroll)
+
+        // Recent emoji row
+        val recent = KeyboardPreferences.recentEmojis(this)
+        if (recent.isNotEmpty()) {
+            wrap.addView(TextView(this).apply {
+                text = "Gần đây"
+                setTextColor(textSecondary)
+                textSize = 12f
+                setPadding(dp(8f), dp(4f), dp(8f), dp(2f))
+            })
+            val recentRow = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
+            val recentLine = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            recent.forEach { e ->
+                recentLine.addView(TextView(this).apply {
+                    text = e
+                    textSize = 22f
+                    setPadding(dp(10f), dp(8f), dp(10f), dp(8f))
+                    setOnClickListener {
+                        feedback(this)
+                        currentInputConnection?.commitText(e, 1)
+                        KeyboardPreferences.addRecentEmoji(this@AeroInputMethodService, e)
+                    }
+                })
+            }
+            recentRow.addView(recentLine)
+            wrap.addView(recentRow)
+        }
+
+        val tabsScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
         val tabs = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(dp(2f), dp(4f), dp(2f), dp(4f))
@@ -262,14 +556,26 @@ class AeroInputMethodService : InputMethodService() {
         tabsScroll.addView(tabs)
         wrap.addView(tabsScroll)
 
-        // Grid of emojis
         val scroll = ScrollView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(200f)
-            )
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(180f))
         }
         val grid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val emojis = EmojiData.categories[emojiCategoryIndex].emojis
+        val emojis = if (emojiSearchQuery.isNotBlank()) {
+            EmojiData.allEmojis().filter {
+                // simple: filter by index cycling keywords is limited; show all matching recent category labels
+                true
+            }.let { all ->
+                // Map ASCII query to categories by keyword
+                val q = emojiSearchQuery.lowercase()
+                val cat = EmojiData.categories.filter {
+                    it.name.lowercase().contains(q) || it.icon.contains(q)
+                }
+                if (cat.isNotEmpty()) cat.flatMap { it.emojis }
+                else EmojiData.categories[emojiCategoryIndex].emojis
+            }
+        } else {
+            EmojiData.categories[emojiCategoryIndex].emojis
+        }
         var row: LinearLayout? = null
         emojis.forEachIndexed { idx, e ->
             if (idx % 8 == 0) {
@@ -285,19 +591,15 @@ class AeroInputMethodService : InputMethodService() {
                 gravity = Gravity.CENTER
                 setPadding(dp(6f), dp(8f), dp(6f), dp(8f))
                 setOnClickListener {
-                    haptic()
+                    feedback(this)
                     currentInputConnection?.commitText(e, 1)
+                    KeyboardPreferences.addRecentEmoji(this@AeroInputMethodService, e)
                 }
             }
-            row?.addView(
-                cell,
-                LinearLayout.LayoutParams(0, dp(42f), 1f)
-            )
+            row?.addView(cell, LinearLayout.LayoutParams(0, dp(42f), 1f))
         }
         scroll.addView(grid)
         wrap.addView(scroll)
-
-        // Close
         wrap.addView(actionBarButton("Đóng emoji") {
             panel = Panel.NONE
             rebuild()
@@ -305,52 +607,44 @@ class AeroInputMethodService : InputMethodService() {
         return wrap
     }
 
-    // ── Clipboard panel ──────────────────────────────────
     private fun buildClipboardPanel(): LinearLayout {
         val wrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val title = TextView(this).apply {
-            text = "Bảng ghi nhớ (clipboard)"
+        wrap.addView(TextView(this).apply {
+            text = "Bảng ghi nhớ"
             setTextColor(textPrimary)
             textSize = 14f
             setPadding(dp(8f), dp(6f), dp(8f), dp(4f))
-        }
-        wrap.addView(title)
-
+        })
         val scroll = ScrollView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(180f)
-            )
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(180f))
         }
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val items = KeyboardPreferences.clipboardHistory(this)
         if (items.isEmpty()) {
             list.addView(TextView(this).apply {
-                text = "Chưa có nội dung. Sao chép văn bản ở app khác rồi mở lại."
+                text = "Chưa có nội dung."
                 setTextColor(textSecondary)
                 setPadding(dp(12f), dp(16f), dp(12f), dp(16f))
             })
         } else {
             items.forEach { item ->
-                val row = LinearLayout(this).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    setPadding(dp(8f), dp(8f), dp(8f), dp(8f))
+                val row = TextView(this).apply {
+                    text = if (item.length > 80) item.take(80) + "…" else item
+                    setTextColor(textPrimary)
+                    textSize = 13f
+                    maxLines = 2
+                    setPadding(dp(12f), dp(10f), dp(12f), dp(10f))
                     background = GradientDrawable().apply {
                         setColor(keyBg)
                         cornerRadius = dp(8f).toFloat()
                     }
                     setOnClickListener {
-                        haptic()
+                        feedback(this)
                         currentInputConnection?.commitText(item, 1)
                         panel = Panel.NONE
                         rebuild()
                     }
                 }
-                row.addView(TextView(this).apply {
-                    text = if (item.length > 80) item.take(80) + "…" else item
-                    setTextColor(textPrimary)
-                    textSize = 13f
-                    maxLines = 2
-                }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
                 list.addView(row, LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
@@ -359,7 +653,6 @@ class AeroInputMethodService : InputMethodService() {
         }
         scroll.addView(list)
         wrap.addView(scroll)
-
         val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         actions.addView(actionBarButton("Xóa hết") {
             KeyboardPreferences.clearClipboard(this@AeroInputMethodService)
@@ -373,14 +666,13 @@ class AeroInputMethodService : InputMethodService() {
         return wrap
     }
 
-    // ── More / text edit / one-hand ──────────────────────
     private fun buildMorePanel(): LinearLayout {
         val wrap = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(6f), dp(6f), dp(6f), dp(6f))
         }
         wrap.addView(TextView(this).apply {
-            text = "Chỉnh sửa văn bản & chế độ"
+            text = "Chỉnh sửa & chế độ"
             setTextColor(textPrimary)
             textSize = 14f
             setPadding(0, 0, 0, dp(8f))
@@ -400,9 +692,7 @@ class AeroInputMethodService : InputMethodService() {
         }
 
         row(listOf(
-            "Select all" to {
-                currentInputConnection?.performContextMenuAction(android.R.id.selectAll)
-            },
+            "All" to { currentInputConnection?.performContextMenuAction(android.R.id.selectAll) },
             "Cut" to {
                 currentInputConnection?.performContextMenuAction(android.R.id.cut)
                 captureClipboard()
@@ -411,40 +701,30 @@ class AeroInputMethodService : InputMethodService() {
                 currentInputConnection?.performContextMenuAction(android.R.id.copy)
                 captureClipboard()
             },
-            "Paste" to {
-                currentInputConnection?.performContextMenuAction(android.R.id.paste)
+            "Paste" to { currentInputConnection?.performContextMenuAction(android.R.id.paste) }
+        ))
+        row(listOf(
+            "Undo" to { undoLast() },
+            "Del từ" to { deleteWord() },
+            "56dp" to {
+                KeyboardPreferences.setKeyHeightDp(this@AeroInputMethodService, 56)
+                panel = Panel.NONE; rebuild()
+            },
+            "68dp" to {
+                KeyboardPreferences.setKeyHeightDp(this@AeroInputMethodService, 68)
+                panel = Panel.NONE; rebuild()
             }
         ))
 
         row(listOf(
-            "← từ" to {
-                currentInputConnection?.deleteSurroundingText(1, 0) // simple; word delete hard without IC
-            },
-            "Undo" to {
-                // best-effort
-                currentInputConnection?.performContextMenuAction(android.R.id.undo)
-            },
-            "←" to {
-                currentInputConnection?.sendKeyEvent(
-                    android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_DPAD_LEFT)
-                )
-                currentInputConnection?.sendKeyEvent(
-                    android.view.KeyEvent(android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_DPAD_LEFT)
-                )
-            },
-            "→" to {
-                currentInputConnection?.sendKeyEvent(
-                    android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_DPAD_RIGHT)
-                )
-                currentInputConnection?.sendKeyEvent(
-                    android.view.KeyEvent(android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_DPAD_RIGHT)
-                )
-            }
+            "←" to { sendDpad(android.view.KeyEvent.KEYCODE_DPAD_LEFT) },
+            "→" to { sendDpad(android.view.KeyEvent.KEYCODE_DPAD_RIGHT) },
+            "↑" to { sendDpad(android.view.KeyEvent.KEYCODE_DPAD_UP) },
+            "↓" to { sendDpad(android.view.KeyEvent.KEYCODE_DPAD_DOWN) }
         ))
 
-        // One-handed
         wrap.addView(TextView(this).apply {
-            text = "Chế độ một tay"
+            text = "Một tay"
             setTextColor(textSecondary)
             textSize = 12f
             setPadding(0, dp(8f), 0, dp(4f))
@@ -452,22 +732,18 @@ class AeroInputMethodService : InputMethodService() {
         row(listOf(
             "Trái" to {
                 KeyboardPreferences.setOneHanded(this@AeroInputMethodService, 1)
-                panel = Panel.NONE
-                rebuild()
+                panel = Panel.NONE; rebuild()
             },
             "Đầy đủ" to {
                 KeyboardPreferences.setOneHanded(this@AeroInputMethodService, 0)
-                panel = Panel.NONE
-                rebuild()
+                panel = Panel.NONE; rebuild()
             },
             "Phải" to {
                 KeyboardPreferences.setOneHanded(this@AeroInputMethodService, 2)
-                panel = Panel.NONE
-                rebuild()
+                panel = Panel.NONE; rebuild()
             }
         ))
 
-        // Theme quick
         wrap.addView(TextView(this).apply {
             text = "Giao diện"
             setTextColor(textSecondary)
@@ -477,15 +753,68 @@ class AeroInputMethodService : InputMethodService() {
         row(listOf(
             "Tối" to {
                 KeyboardPreferences.setTheme(this@AeroInputMethodService, "dark")
-                loadTheme()
-                panel = Panel.NONE
-                rebuild()
+                loadTheme(); panel = Panel.NONE; rebuild()
             },
             "Sáng" to {
                 KeyboardPreferences.setTheme(this@AeroInputMethodService, "light")
-                loadTheme()
-                panel = Panel.NONE
-                rebuild()
+                loadTheme(); panel = Panel.NONE; rebuild()
+            },
+            "Auto" to {
+                KeyboardPreferences.setTheme(this@AeroInputMethodService, "system")
+                loadTheme(); panel = Panel.NONE; rebuild()
+            }
+        ))
+        wrap.addView(TextView(this).apply {
+            text = "Màu accent"
+            setTextColor(textSecondary)
+            textSize = 12f
+            setPadding(0, dp(8f), 0, dp(4f))
+        })
+        row(listOf(
+            "Xanh" to {
+                KeyboardPreferences.setAccent(this@AeroInputMethodService, "blue")
+                loadTheme(); panel = Panel.NONE; rebuild()
+            },
+            "Lá" to {
+                KeyboardPreferences.setAccent(this@AeroInputMethodService, "green")
+                loadTheme(); panel = Panel.NONE; rebuild()
+            },
+            "Cam" to {
+                KeyboardPreferences.setAccent(this@AeroInputMethodService, "orange")
+                loadTheme(); panel = Panel.NONE; rebuild()
+            },
+            "Tím" to {
+                KeyboardPreferences.setAccent(this@AeroInputMethodService, "purple")
+                loadTheme(); panel = Panel.NONE; rebuild()
+            }
+        ))
+        wrap.addView(TextView(this).apply {
+            text = "Nhanh"
+            setTextColor(textSecondary)
+            textSize = 12f
+            setPadding(0, dp(8f), 0, dp(4f))
+        })
+        row(listOf(
+            if (KeyboardPreferences.hideToolbar(this@AeroInputMethodService)) "Hiện bar" to {
+                KeyboardPreferences.setHideToolbar(this@AeroInputMethodService, false)
+                panel = Panel.NONE; rebuild()
+            } else "Ẩn bar" to {
+                KeyboardPreferences.setHideToolbar(this@AeroInputMethodService, true)
+                panel = Panel.NONE; rebuild()
+            },
+            if (KeyboardPreferences.incognito(this@AeroInputMethodService)) "Incog tắt" to {
+                KeyboardPreferences.setIncognito(this@AeroInputMethodService, false)
+                panel = Panel.NONE; rebuild()
+            } else "Incog bật" to {
+                KeyboardPreferences.setIncognito(this@AeroInputMethodService, true)
+                panel = Panel.NONE; rebuild()
+            },
+            if (KeyboardPreferences.keyBorder(this@AeroInputMethodService)) "Bỏ viền" to {
+                KeyboardPreferences.setKeyBorder(this@AeroInputMethodService, false)
+                panel = Panel.NONE; rebuild()
+            } else "Viền phím" to {
+                KeyboardPreferences.setKeyBorder(this@AeroInputMethodService, true)
+                panel = Panel.NONE; rebuild()
             }
         ))
 
@@ -496,6 +825,15 @@ class AeroInputMethodService : InputMethodService() {
         return wrap
     }
 
+    private fun sendDpad(code: Int) {
+        currentInputConnection?.sendKeyEvent(
+            android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, code)
+        )
+        currentInputConnection?.sendKeyEvent(
+            android.view.KeyEvent(android.view.KeyEvent.ACTION_UP, code)
+        )
+    }
+
     private fun actionBarButton(label: String, action: () -> Unit): Button {
         return Button(this).apply {
             text = label
@@ -503,11 +841,27 @@ class AeroInputMethodService : InputMethodService() {
             setTextColor(textPrimary)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             background = makeKeyBackground(keyBgSpecial)
-            setOnClickListener { haptic(); action() }
+            setOnClickListener { feedback(this); action() }
         }
     }
 
-    // ── Letter / number / symbol rows ────────────────────
+    private fun addTopNumberRow(root: LinearLayout) {
+        val line = LinearLayout(this).apply {
+            gravity = Gravity.CENTER
+            orientation = LinearLayout.HORIZONTAL
+        }
+        val h = (keyHeight() * 0.88f).toInt().coerceAtLeast(dp(48f))
+        "1234567890".forEach { ch ->
+            line.addView(
+                key(ch.toString()) { currentInputConnection?.commitText(ch.toString(), 1) },
+                LinearLayout.LayoutParams(0, h, 1f).apply {
+                    setMargins(hM(), vM(), hM(), vM())
+                }
+            )
+        }
+        root.addView(line)
+    }
+
     private fun addLetterRows(root: LinearLayout) {
         val rows = listOf("qwertyuiop", "asdfghjkl", "zxcvbnm")
         rows.forEachIndexed { index, chars ->
@@ -535,13 +889,7 @@ class AeroInputMethodService : InputMethodService() {
                 val base = ch.toString()
                 val label = if (shiftOnce || shiftLocked) base.uppercase() else base
                 line.addView(
-                    key(label) {
-                        commitChar(label)
-                        if (shiftOnce && !shiftLocked) {
-                            shiftOnce = false
-                            rebuild()
-                        }
-                    },
+                    letterKey(label),
                     LinearLayout.LayoutParams(0, keyHeight(), 1f).apply {
                         setMargins(hM(), vM(), hM(), vM())
                     }
@@ -549,9 +897,7 @@ class AeroInputMethodService : InputMethodService() {
             }
             if (index == 2) {
                 line.addView(
-                    specialKey("⌫", keyBgSpecial) {
-                        currentInputConnection?.deleteSurroundingText(1, 0)
-                    },
+                    deleteKey(),
                     LinearLayout.LayoutParams(0, keyHeight(), 1.35f).apply {
                         setMargins(hM(), vM(), hM(), vM())
                     }
@@ -561,7 +907,43 @@ class AeroInputMethodService : InputMethodService() {
         }
     }
 
-    /** Basic Vietnamese Telex: type tone mark after letter (s f r x j) */
+    private fun afterCommitLetter() {
+        if (shiftOnce && !shiftLocked) {
+            shiftOnce = false
+            rebuild()
+        }
+    }
+
+    private fun commitWithUndo(text: String) {
+        val ic = currentInputConnection ?: return
+        undoBuffer = text
+        ic.commitText(text, 1)
+    }
+
+    private fun undoLast() {
+        val ic = currentInputConnection ?: return
+        val buf = undoBuffer
+        if (buf != null && buf.isNotEmpty()) {
+            ic.deleteSurroundingText(buf.length, 0)
+            undoBuffer = null
+        } else {
+            // fallback: delete one char
+            ic.deleteSurroundingText(1, 0)
+        }
+    }
+
+    private fun deleteWord() {
+        val ic = currentInputConnection ?: return
+        val before = ic.getTextBeforeCursor(40, 0)?.toString() ?: return
+        if (before.isEmpty()) return
+        var i = before.length - 1
+        // skip trailing spaces
+        while (i >= 0 && before[i].isWhitespace()) i--
+        while (i >= 0 && !before[i].isWhitespace()) i--
+        val del = before.length - (i + 1)
+        if (del > 0) ic.deleteSurroundingText(del, 0)
+    }
+
     private fun commitChar(label: String) {
         val ic = currentInputConnection ?: return
         if (language != "vi" || label.length != 1) {
@@ -574,8 +956,7 @@ class AeroInputMethodService : InputMethodService() {
             ic.commitText(label, 1)
             return
         }
-        val base = before[0]
-        val mapped = telexCombine(base, tone)
+        val mapped = telexCombine(before[0], tone)
         if (mapped != null) {
             ic.deleteSurroundingText(1, 0)
             ic.commitText(mapped.toString(), 1)
@@ -585,8 +966,6 @@ class AeroInputMethodService : InputMethodService() {
     }
 
     private fun telexCombine(base: Char, tone: String): Char? {
-        // Minimal Telex: a + s = á, a + f = à, a + r = ả, a + x = ã, a + j = ạ
-        // also aa=â, aw=ă, ee=ê, oo=ô, ow=ơ, uw=ư, dd=đ
         val pairs = mapOf(
             'a' to mapOf("s" to 'á', "f" to 'à', "r" to 'ả', "x" to 'ã', "j" to 'ạ', "a" to 'â', "w" to 'ă'),
             'A' to mapOf("s" to 'Á', "f" to 'À', "r" to 'Ả', "x" to 'Ã', "j" to 'Ạ', "a" to 'Â', "w" to 'Ă'),
@@ -642,9 +1021,7 @@ class AeroInputMethodService : InputMethodService() {
             }
             if (index == 2) {
                 line.addView(
-                    specialKey("⌫", keyBgSpecial) {
-                        currentInputConnection?.deleteSurroundingText(1, 0)
-                    },
+                    deleteKey(),
                     LinearLayout.LayoutParams(0, keyHeight(), 1.4f).apply {
                         setMargins(hM(), vM(), hM(), vM())
                     }
@@ -684,9 +1061,7 @@ class AeroInputMethodService : InputMethodService() {
             }
             if (index == 2) {
                 line.addView(
-                    specialKey("⌫", keyBgSpecial) {
-                        currentInputConnection?.deleteSurroundingText(1, 0)
-                    },
+                    deleteKey(),
                     LinearLayout.LayoutParams(0, keyHeight(), 1.4f).apply {
                         setMargins(hM(), vM(), hM(), vM())
                     }
@@ -719,17 +1094,23 @@ class AeroInputMethodService : InputMethodService() {
                 setMargins(hM(), vM(), hM(), vM())
             }
         )
-        val spaceLabel = if (language == "vi") "Tiếng Việt" else "English"
+
+        // Space with swipe-to-move-cursor + double-space period
         bottom.addView(
-            specialKey(spaceLabel, keyBgAccent) {
-                currentInputConnection?.commitText(" ", 1)
-            },
+            spaceKey(),
             LinearLayout.LayoutParams(0, keyHeight(), 4.2f).apply {
                 setMargins(hM(), vM(), hM(), vM())
             }
         )
+
         bottom.addView(
-            key(".") { currentInputConnection?.commitText(".", 1) },
+            key(".") {
+                currentInputConnection?.commitText(".", 1)
+                if (KeyboardPreferences.autoCapital(this@AeroInputMethodService)) {
+                    shiftOnce = true
+                    rebuild()
+                }
+            },
             LinearLayout.LayoutParams(0, keyHeight(), 0.85f).apply {
                 setMargins(hM(), vM(), hM(), vM())
             }
@@ -757,6 +1138,10 @@ class AeroInputMethodService : InputMethodService() {
                         )
                     )
                 }
+                if (KeyboardPreferences.autoCapital(this@AeroInputMethodService)) {
+                    shiftOnce = true
+                    rebuild()
+                }
             },
             LinearLayout.LayoutParams(0, keyHeight(), 1.3f).apply {
                 setMargins(hM(), vM(), hM(), vM())
@@ -765,17 +1150,250 @@ class AeroInputMethodService : InputMethodService() {
         return bottom
     }
 
-    // ── Voice & Translate ────────────────────────────────
+    private fun spaceKey(): Button {
+        val spaceLabel = if (language == "vi") "Tiếng Việt" else "English"
+        return Button(this).apply {
+            text = spaceLabel
+            isAllCaps = false
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTextColor(textSecondary)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setPadding(dp(2f), dp(2f), dp(2f), dp(2f))
+            minHeight = keyHeight()
+            minimumHeight = keyHeight()
+            background = makeKeyBackground(keyBgAccent)
+            stateListAnimator = null
+            elevation = 0f
+
+            var downX = 0f
+            var moved = false
+            var longLang = false
+            val longRun = Runnable {
+                longLang = true
+                language = if (language == "vi") "en" else "vi"
+                KeyboardPreferences.setLanguage(this@AeroInputMethodService, language)
+                Toast.makeText(
+                    this@AeroInputMethodService,
+                    if (language == "vi") "Tiếng Việt" else "English",
+                    Toast.LENGTH_SHORT
+                ).show()
+                rebuild()
+            }
+            setOnTouchListener { v, e ->
+                when (e.action) {
+                    MotionEvent.ACTION_DOWN -> {
+                        downX = e.rawX
+                        moved = false
+                        longLang = false
+                        handler.postDelayed(longRun, 450)
+                        true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        if (KeyboardPreferences.spaceSwipeCursor(this@AeroInputMethodService)) {
+                            val dx = e.rawX - downX
+                            if (kotlin.math.abs(dx) > dp(18f)) {
+                                moved = true
+                                handler.removeCallbacks(longRun)
+                                if (dx > 0) sendDpad(android.view.KeyEvent.KEYCODE_DPAD_RIGHT)
+                                else sendDpad(android.view.KeyEvent.KEYCODE_DPAD_LEFT)
+                                downX = e.rawX
+                            }
+                        }
+                        true
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        handler.removeCallbacks(longRun)
+                        if (!moved && !longLang && e.action == MotionEvent.ACTION_UP) {
+                            feedback(v)
+                            onSpaceTap()
+                        }
+                        true
+                    }
+                    else -> false
+                }
+            }
+        }
+    }
+
+    private fun onSpaceTap() {
+        val now = System.currentTimeMillis()
+        val ic = currentInputConnection ?: return
+        if (KeyboardPreferences.doubleSpacePeriod(this) && now - lastSpaceTime < 350) {
+            // replace previous space with ". "
+            ic.deleteSurroundingText(1, 0)
+            ic.commitText(". ", 1)
+            lastSpaceTime = 0
+            if (KeyboardPreferences.autoCapital(this)) {
+                shiftOnce = true
+                rebuild()
+            }
+        } else {
+            ic.commitText(" ", 1)
+            lastSpaceTime = now
+        }
+    }
+
+    private fun letterKey(label: String): Button {
+        return Button(this).apply {
+            text = label
+            isAllCaps = false
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
+            setTextColor(textPrimary)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setPadding(dp(2f), dp(2f), dp(2f), dp(2f))
+            minHeight = keyHeight()
+            minimumHeight = keyHeight()
+            includeFontPadding = false
+            background = makeKeyBackground(keyBg)
+            stateListAnimator = null
+            elevation = 0f
+            isLongClickable = true
+
+            var longTriggered = false
+            val longRun = Runnable {
+                if (longPressMap.containsKey(label)) {
+                    longTriggered = true
+                    dismissPreview()
+                    showLongPressPicker(this, label)
+                }
+            }
+            setOnTouchListener { v, e ->
+                when (e.action) {
+                    MotionEvent.ACTION_DOWN -> {
+                        longTriggered = false
+                        showPreview(v, label)
+                        handler.postDelayed(longRun, 400)
+                        true
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        handler.removeCallbacks(longRun)
+                        dismissPreview()
+                        if (!longTriggered && e.action == MotionEvent.ACTION_UP) {
+                            feedback(v)
+                            commitChar(label)
+                            afterCommitLetter()
+                        }
+                        true
+                    }
+                    else -> false
+                }
+            }
+        }
+    }
+
+    private fun deleteKey(): Button {
+        return Button(this).apply {
+            text = "⌫"
+            isAllCaps = false
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            setTextColor(textSecondary)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setPadding(dp(2f), dp(2f), dp(2f), dp(2f))
+            minHeight = keyHeight()
+            minimumHeight = keyHeight()
+            background = makeKeyBackground(keyBgSpecial)
+            stateListAnimator = null
+            elevation = 0f
+            var wordDelete = false
+            val wordRun = Runnable {
+                wordDelete = true
+                stopDeleteRepeat()
+                deleteWord()
+            }
+            setOnTouchListener { v, e ->
+                when (e.action) {
+                    MotionEvent.ACTION_DOWN -> {
+                        feedback(v)
+                        wordDelete = false
+                        currentInputConnection?.deleteSurroundingText(1, 0)
+                        startDeleteRepeat()
+                        // giữ lâu hơn một chút → xóa cả từ
+                        handler.postDelayed(wordRun, 600)
+                        true
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        handler.removeCallbacks(wordRun)
+                        stopDeleteRepeat()
+                        true
+                    }
+                    else -> false
+                }
+            }
+        }
+    }
+
+    private fun key(label: String, action: () -> Unit): Button {
+        return Button(this).apply {
+            text = label
+            isAllCaps = false
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
+            setTextColor(textPrimary)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setPadding(dp(2f), dp(2f), dp(2f), dp(2f))
+            minHeight = keyHeight()
+            minimumHeight = keyHeight()
+            includeFontPadding = false
+            background = makeKeyBackground(keyBg)
+            stateListAnimator = null
+            elevation = 0f
+            setOnTouchListener { v, e ->
+                when (e.action) {
+                    MotionEvent.ACTION_DOWN -> {
+                        showPreview(v, label)
+                        true
+                    }
+                    MotionEvent.ACTION_UP -> {
+                        dismissPreview()
+                        feedback(v)
+                        action()
+                        true
+                    }
+                    MotionEvent.ACTION_CANCEL -> {
+                        dismissPreview()
+                        true
+                    }
+                    else -> false
+                }
+            }
+        }
+    }
+
+    private fun specialKey(label: String, bg: Int, action: () -> Unit): Button {
+        return Button(this).apply {
+            text = label
+            isAllCaps = false
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            setTextColor(if (bg == enterColor) Color.WHITE else textSecondary)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setPadding(dp(2f), dp(2f), dp(2f), dp(2f))
+            minHeight = keyHeight()
+            minimumHeight = keyHeight()
+            includeFontPadding = false
+            background = makeKeyBackground(bg)
+            stateListAnimator = null
+            elevation = 0f
+            setOnClickListener {
+                feedback(this)
+                action()
+            }
+        }
+    }
+
+    private fun makeKeyBackground(color: Int): GradientDrawable {
+        return GradientDrawable().apply {
+            setColor(color)
+            cornerRadius = dp(8f).toFloat()
+            if (KeyboardPreferences.keyBorder(this@AeroInputMethodService)) {
+                setStroke(dp(1f), 0x44FFFFFF)
+            }
+        }
+    }
+
     private fun startVoiceInput() {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
             != PackageManager.PERMISSION_GRANTED
         ) {
-            Toast.makeText(
-                this,
-                "Cần cấp quyền Micro trong Cài đặt ứng dụng",
-                Toast.LENGTH_LONG
-            ).show()
-            // Open app settings
+            Toast.makeText(this, "Cần cấp quyền Micro trong Cài đặt ứng dụng", Toast.LENGTH_LONG).show()
             try {
                 val intent = Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
                 intent.data = Uri.parse("package:$packageName")
@@ -794,17 +1412,14 @@ class AeroInputMethodService : InputMethodService() {
                 putExtra(RecognizerIntent.EXTRA_PROMPT, "Nói gì đó…")
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
-            // IME cannot easily get activity result; open recognizer and user pastes, or use
-            // continuous recognition later. For now launch system UI.
             startActivity(intent)
-            Toast.makeText(this, "Sau khi nhận dạng, chạm 📋 để dán", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Sau khi nhận dạng, chạm icon clipboard để dán", Toast.LENGTH_SHORT).show()
         } catch (_: Exception) {
             Toast.makeText(this, "Thiết bị không hỗ trợ nhận dạng giọng nói", Toast.LENGTH_SHORT).show()
         }
     }
 
     private fun openTranslate() {
-        // Open Google Translate with current selection / last text if possible
         try {
             val text = currentInputConnection?.getSelectedText(0)?.toString()
                 ?: currentInputConnection?.getTextBeforeCursor(200, 0)?.toString()
@@ -817,67 +1432,9 @@ class AeroInputMethodService : InputMethodService() {
             } else {
                 Uri.parse("https://translate.google.com")
             }
-            val intent = Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            startActivity(intent)
+            startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         } catch (_: Exception) {
             Toast.makeText(this, "Không mở được Google Dịch", Toast.LENGTH_SHORT).show()
-        }
-    }
-
-    private fun haptic() {
-        if (KeyboardPreferences.vibration(this)) {
-            // performed on view
-        }
-    }
-
-    private fun key(label: String, action: () -> Unit): Button {
-        return Button(this).apply {
-            text = label
-            isAllCaps = false
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
-            setTextColor(textPrimary)
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            setPadding(0, 0, 0, 0)
-            minHeight = 0
-            minimumHeight = 0
-            background = makeKeyBackground(keyBg)
-            stateListAnimator = null
-            elevation = 0f
-            setOnClickListener {
-                if (KeyboardPreferences.vibration(this@AeroInputMethodService)) {
-                    performHapticFeedback(android.view.HapticFeedbackConstants.KEYBOARD_TAP)
-                }
-                action()
-            }
-        }
-    }
-
-    private fun specialKey(label: String, bg: Int, action: () -> Unit): Button {
-        return Button(this).apply {
-            text = label
-            isAllCaps = false
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-            setTextColor(if (bg == enterColor) Color.WHITE else textSecondary)
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            setPadding(0, 0, 0, 0)
-            minHeight = 0
-            minimumHeight = 0
-            background = makeKeyBackground(bg)
-            stateListAnimator = null
-            elevation = 0f
-            setOnClickListener {
-                if (KeyboardPreferences.vibration(this@AeroInputMethodService)) {
-                    performHapticFeedback(android.view.HapticFeedbackConstants.KEYBOARD_TAP)
-                }
-                action()
-            }
-        }
-    }
-
-    private fun makeKeyBackground(color: Int): GradientDrawable {
-        return GradientDrawable().apply {
-            setColor(color)
-            cornerRadius = dp(12f).toFloat()
         }
     }
 }
